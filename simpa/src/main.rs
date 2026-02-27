@@ -1,4 +1,7 @@
-use async_channel::unbounded;
+use async_channel::unbounded;//commented before
+use std::collections::HashMap;//added
+use std::collections::BTreeSet; //added
+
 use clap::Parser;
 use futures::{Future, future::try_join_all};
 use itertools::Itertools;
@@ -108,6 +111,10 @@ struct Args {
     /// Use testnet-11 consensus params
     #[arg(long, default_value_t = false)]
     testnet11: bool,
+
+    /// Use simnet consensus params with K=5  
+	#[arg(long, default_value_t = false)]  
+	simnet: bool,
     /// Enable performance metrics: cpu, memory, disk io usage
     #[arg(long, default_value_t = false)]
     perf_metrics: bool,
@@ -133,6 +140,10 @@ struct Args {
 
     #[arg(long)]
     blocks_json_gz_output_path: Option<String>,
+    
+	/// Analyze convergence metrics from loaded database  
+	#[arg(long, default_value_t = false)]  
+	analyze_convergence: bool,
 }
 
 #[cfg(feature = "heap")]
@@ -274,7 +285,16 @@ fn main_impl(mut args: Args) {
         consensus.shutdown(handles);
         (consensus, lifetime)
     };
-
+	//modification for convergence calling analysis function
+	if args.analyze_convergence {  
+    let results = analyze_convergence_metrics(&consensus,config.params.genesis.hash);  
+    	info!("[Convergence Analysis]");  
+	info!("Average stabilization time: {:.2} blocks", results.avg_stabilization_time);  
+	info!("Blue score variance: {:.2}", results.blue_score_variance);  
+	info!("Red block ratio: {:.2}%", results.red_block_ratio);  
+	info!("Competing tips observed: {}", results.competing_tips);  
+	info!("Total blocks analyzed: {}", results.total_blocks);
+}
     if let Some(blocks_json_output_path) = args.blocks_json_gz_output_path {
         blocks_json::write_blocks_json(&config.params, &consensus, &blocks_json_output_path);
     }
@@ -354,6 +374,15 @@ fn apply_args_to_consensus_params(args: &Args, params: &mut Params) {
     // We have no actual PoW in the simulation, so the true max is most reflective,
     // however we avoid the actual max since it is reserved for the DB prefix scheme
     params.max_block_level = BlockLevel::MAX - 1;
+
+	// modification here
+	if args.simnet {  
+    params.ghostdag_k = 10;  
+    params.mergeset_size_limit = 10 * 10;  
+    params.max_block_parents = u8::max((0.66 * 5.0) as u8, 10);  
+    info!("Using simnet configuration with GHOSTDAG K=5");  
+    return; // Skip the rest of the parameter adjustments  
+} //ends here
     // params.genesis.timestamp = 0;
     if args.testnet11 {
         info!(
@@ -366,7 +395,7 @@ fn apply_args_to_consensus_params(args: &Args, params: &mut Params) {
         let max_delay = args.delay.max(NETWORK_DELAY_BOUND as f64);
         let k = u64::max(calculate_ghostdag_k(2.0 * max_delay * args.bps, 0.05), params.ghostdag_k() as u64);
         let k = u64::min(k, KType::MAX as u64) as KType; // Clamp to KType::MAX
-        params.ghostdag_k = k;
+        params.ghostdag_k = 20;
         params.mergeset_size_limit = k as u64 * 10;
         params.max_block_parents = u8::max((0.66 * k as f64) as u8, 10);
         params.target_time_per_block = (1000.0 / args.bps) as u64;
@@ -511,7 +540,97 @@ fn print_stats(src_consensus: &Consensus, hashes: &[Hash], delay: f64, bps: f64,
     info!("[Average stats of generated DAG] blues: {blues_mean}, reds: {reds_mean}, parents: {parents_mean}, txs: {txs_mean}");
     num_txs
 }
+//code for convergence analysis
+fn analyze_convergence_metrics(consensus: &Consensus, genesis_hash: Hash) -> ConvergenceResults {  
+    let mut blue_sets = HashMap::new();  
+    let mut stabilization_times = Vec::new();  
+    let mut blue_scores = Vec::new();  
+    let mut red_ratios = Vec::new();  
+    let mut competing_tips_count = 0;  
+  
+    // Traverse from genesis to sink  
+    let hashes = topologically_ordered_hashes(&*consensus, genesis_hash, false);  
+  
+    for (i, &hash) in hashes.iter().enumerate() {  
+        let ghostdag_data = consensus.ghostdag_store.get_data(hash).unwrap();  
+          
+        // Track blue set for stabilization  
+        let blue_set: BTreeSet<Hash> = ghostdag_data.mergeset_blues.iter().cloned().collect();  
+          
+        if let Some(prev_index) = blue_sets.get(&blue_set) {  
+            stabilization_times.push(i - prev_index);  
+        }  
+        blue_sets.insert(blue_set, i);  
+          
+        // Track blue score for variance  
+        blue_scores.push(ghostdag_data.blue_score);  
+          
+        // Calculate red block ratio  
+        let total_blocks = ghostdag_data.mergeset_blues.len() + ghostdag_data.mergeset_reds.len();  
+        if total_blocks > 0 {  
+            red_ratios.push(ghostdag_data.mergeset_reds.len() as f64 / total_blocks as f64);  
+        }  
+          
+        // Detect competing tips (multiple blocks at similar blue scores)  
+        if i > 0 {  
+            let prev_score = blue_scores[i-1];  
+            let current_score = ghostdag_data.blue_score;  
+            if current_score <= prev_score + 1 {  
+                competing_tips_count += 1;  
+            }  
+        }  
+    }  
+  
+    // Calculate metrics  
+    let avg_stabilization = if stabilization_times.is_empty() {  
+        0.0  
+    } else {  
+        stabilization_times.iter().sum::<usize>() as f64 / stabilization_times.len() as f64  
+    };  
+      
+    let blue_score_variance = if blue_scores.is_empty() {  
+        0.0  
+    } else {  
+        let mean = blue_scores.iter().sum::<u64>() as f64 / blue_scores.len() as f64;  
+        blue_scores.iter().map(|&x| {  
+            let diff = x as f64 - mean;  
+            diff * diff  
+        }).sum::<f64>() / blue_scores.len() as f64  
+    };  
+      
+    let avg_red_ratio = if red_ratios.is_empty() {  
+        0.0  
+    } else {  
+        red_ratios.iter().sum::<f64>() / red_ratios.len() as f64  
+    };  
+  
+    info!("[ Convergence Analysis]");  
+    info!("Average stabilization time: {:.2} blocks", avg_stabilization);  
+    info!("Blue score variance: {:.2}", blue_score_variance);  
+    info!("Average red block ratio: {:.3}", avg_red_ratio);  
+    info!("Competing tips detected: {}", competing_tips_count);  
+    info!("Total blocks analyzed: {}", hashes.len());  
+  
+    ConvergenceResults {  
+        avg_stabilization_time: avg_stabilization,  
+        blue_score_variance,  
+        total_blocks: hashes.len(),  
+        red_block_ratio: avg_red_ratio,  
+        competing_tips: competing_tips_count,  
+    }  
+}  
+  
+// Update the struct to include new metrics  
+struct ConvergenceResults {  
+    avg_stabilization_time: f64,  
+    blue_score_variance: f64,  
+    total_blocks: usize,  
+    red_block_ratio: f64,  
+    competing_tips: u64,  
+}  
 
+
+//ends here
 #[cfg(test)]
 mod tests {
     use super::*;
