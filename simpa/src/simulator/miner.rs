@@ -78,7 +78,21 @@ pub struct Miner {
 
     // Mass calculator
     mass_calculator: MassCalculator,
+	// Adversarial mining fields  
+    pub(super) is_adversarial: bool,  
+    pub(super) attack_strategy: AttackStrategy,  
+    pub(super) hash_power_fraction: f64,  
+    pub(super) withheld_blocks: Vec<Block>,  
+    pub(super) burst_release_counter: u64, 
 }
+  
+  
+#[derive(Debug, Clone)]  
+pub enum AttackStrategy {  
+    None,  
+    Withhold(f64),        // Withhold fraction of blocks  
+    BurstRelease(u64),    // Release withheld blocks in bursts  
+}// end
 
 impl Miner {
     pub fn new(
@@ -92,6 +106,9 @@ impl Miner {
         target_txs_per_block: u64,
         target_blocks: Option<u64>,
         long_payload: bool,
+	is_adversarial: bool,//extended
+	attack_strategy: AttackStrategy,
+	hash_power_fraction: f64,
     ) -> Self {
         let (schnorr_public_key, _) = pk.x_only_public_key();
         let script_pub_key_script = once(0x20).chain(schnorr_public_key.serialize()).chain(once(0xac)).collect_vec(); // TODO: Use script builder when available to create p2pk properly
@@ -117,6 +134,11 @@ impl Miner {
                 params.storage_mass_parameter,
             ),
             long_payload,
+	    is_adversarial,  
+            attack_strategy,  
+            hash_power_fraction,  
+            withheld_blocks: Vec::new(),  
+            burst_release_counter: 0,
         }
     }
 
@@ -206,11 +228,42 @@ impl Miner {
         )
     }
 
-    pub fn mine(&mut self, env: &mut Environment<Block>) -> Suspension {
-        let block = self.build_new_block(env.now());
-        env.broadcast(self.id, block);
-        self.sample_mining_interval()
-    }
+    pub fn mine(&mut self, env: &mut Environment<Block>) -> Suspension {  
+    let block = self.build_new_block(env.now());  
+      
+    if self.is_adversarial {  
+        match self.attack_strategy {  
+            AttackStrategy::Withhold(withhold_prob) => {  
+                if self.rng.r#gen::<f64>() < withhold_prob {  
+                    // Withhold the block  
+                    self.withheld_blocks.push(block);  
+                } else {  
+                    // Release the block  
+                    env.broadcast(self.id, block);  
+                }  
+            }  
+            AttackStrategy::BurstRelease(burst_size) => {  
+                self.withheld_blocks.push(block);  
+                self.burst_release_counter += 1;  
+                  
+                if self.burst_release_counter >= burst_size {  
+                    // Release all withheld blocks in burst  
+                    for withheld_block in self.withheld_blocks.drain(..) {  
+                        env.broadcast(self.id, withheld_block);  
+                    }  
+                    self.burst_release_counter = 0;  
+                }  
+            }  
+            AttackStrategy::None => {  
+                env.broadcast(self.id, block);  
+            }  
+        }  
+    } else {  
+        env.broadcast(self.id, block);  
+    }  
+      
+    self.sample_mining_interval()  
+}    
 
     fn sample_mining_interval(&mut self) -> Suspension {
         Suspension::Timeout(max((self.dist.sample(&mut self.rng) * 1000.0) as u64, 1))

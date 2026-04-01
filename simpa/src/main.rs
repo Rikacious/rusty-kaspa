@@ -1,4 +1,5 @@
 use async_channel::unbounded;//commented before
+use crate::simulator::miner::AttackStrategy;//added
 use std::collections::HashMap;//added
 use std::collections::BTreeSet; //added
 
@@ -144,6 +145,36 @@ struct Args {
 	/// Analyze convergence metrics from loaded database  
 	#[arg(long, default_value_t = false)]  
 	analyze_convergence: bool,
+	/// Analyze quantitative blue/red dynamics from loaded database    
+	#[arg(long, default_value_t = false)]    
+	analyze_dynamics: bool,
+	/// Analyze convergence metrics from loaded database    
+	///#[arg(long, default_value_t = false)]    
+	///analyze_convergence: bool,
+	/// Adversarial hash power fraction (0.0-1.0)  
+	#[arg(long, default_value_t = 0.0)]  
+	adversarial_hash_power: f64,  
+  
+	/// Attack strategy: none, withhold, or burst  
+	#[arg(long, default_value = "none")]  
+	attack_strategy: String,  
+  
+	/// Number of blocks to accumulate before burst release  
+	#[arg(long, default_value_t = 5)]  
+	burst_size: u64,
+}
+
+fn parse_attack_strategy(
+    strategy: &str,
+    adversarial_hash_power: f64,
+    burst_size: u64,
+) -> AttackStrategy {
+    match strategy {
+        "withhold" => AttackStrategy::Withhold(adversarial_hash_power),
+        "burst" => AttackStrategy::BurstRelease(burst_size),
+        "none" => AttackStrategy::None,
+        other => panic!("Unknown attack strategy: {}", other),
+    }
 }
 
 #[cfg(feature = "heap")]
@@ -271,30 +302,72 @@ fn main_impl(mut args: Args) {
     } else {
         let until = if args.target_blocks.is_none() { config.genesis.timestamp + args.sim_time * 1000 } else { u64::MAX }; // milliseconds
         let mut sim = KaspaNetworkSimulator::new(args.delay, args.bps, args.target_blocks, config.clone(), args.output_dir);
-        let (consensus, handles, lifetime) = sim
-            .init(
-                args.miners,
-                args.tpb,
-                args.rocksdb_stats,
-                args.rocksdb_stats_period_sec,
-                args.rocksdb_files_limit,
-                args.rocksdb_mem_budget,
-                args.long_payload,
-            )
-            .run(until);
-        consensus.shutdown(handles);
-        (consensus, lifetime)
+	//
+	// Parse adversarial parameters
+assert!(
+    (0.0..=1.0).contains(&args.adversarial_hash_power),
+    "adversarial_hash_power must be between 0.0 and 1.0"
+);
+assert!(args.burst_size > 0, "burst_size must be > 0");
+
+let attack_strategy = parse_attack_strategy(
+    &args.attack_strategy,
+    args.adversarial_hash_power,
+    args.burst_size,
+);
+
+// modified
+let (consensus, handles, lifetime) = if args.adversarial_hash_power > 0.0 {
+    println!("Using adversarial initialization");
+    sim.init_with_adversarial(
+        args.miners,
+        args.tpb,
+        args.rocksdb_stats,
+        args.rocksdb_stats_period_sec,
+        args.rocksdb_files_limit,
+        args.rocksdb_mem_budget,
+        args.long_payload,
+        args.adversarial_hash_power,
+        attack_strategy,
+    ).run(until)
+} else {
+    sim.init(
+        args.miners,
+        args.tpb,
+        args.rocksdb_stats,
+        args.rocksdb_stats_period_sec,
+        args.rocksdb_files_limit,
+        args.rocksdb_mem_budget,
+        args.long_payload,
+    ).run(until)
+};
+
+println!(
+    "Adversarial config: hash_power={}, strategy={}, burst_size={}",
+    args.adversarial_hash_power,
+    args.attack_strategy,
+    args.burst_size
+);
+consensus.shutdown(handles);
+(consensus, lifetime) 
     };
 	//modification for convergence calling analysis function
 	if args.analyze_convergence {  
-    let results = analyze_convergence_metrics(&consensus,config.params.genesis.hash);  
-    	info!("[Convergence Analysis]");  
-	info!("Average stabilization time: {:.2} blocks", results.avg_stabilization_time);  
-	info!("Blue score variance: {:.2}", results.blue_score_variance);  
-	info!("Red block ratio: {:.2}%", results.red_block_ratio);  
-	info!("Competing tips observed: {}", results.competing_tips);  
-	info!("Total blocks analyzed: {}", results.total_blocks);
-}
+    	let _results = analyze_convergence_metrics(&consensus,config.params.genesis.hash);  
+    		//info!("[Convergence Analysis]");  
+		//info!("Average stabilization time: {:.2} blocks", results.avg_stabilization_time);  
+		//info!("Blue score variance: {:.2}", results.blue_score_variance);  
+		//info!("Red block ratio: {:.2}%", results.red_block_ratio);  
+		//info!("Competing tips observed: {}", results.competing_tips);  
+		//info!("Total blocks analyzed: {}", results.total_blocks);
+	}
+	// modification for quantitative dynamics
+	
+	if args.analyze_dynamics {  
+    		let _results = analyze_quantitative_dynamics(&consensus, config.params.genesis.hash);  
+    		// Results are already logged inside the function  
+	}
+	//ends here
     if let Some(blocks_json_output_path) = args.blocks_json_gz_output_path {
         blocks_json::write_blocks_json(&config.params, &consensus, &blocks_json_output_path);
     }
@@ -375,14 +448,7 @@ fn apply_args_to_consensus_params(args: &Args, params: &mut Params) {
     // however we avoid the actual max since it is reserved for the DB prefix scheme
     params.max_block_level = BlockLevel::MAX - 1;
 
-	// modification here
-	if args.simnet {  
-    params.ghostdag_k = 10;  
-    params.mergeset_size_limit = 10 * 10;  
-    params.max_block_parents = u8::max((0.66 * 5.0) as u8, 10);  
-    info!("Using simnet configuration with GHOSTDAG K=5");  
-    return; // Skip the rest of the parameter adjustments  
-} //ends here
+
     // params.genesis.timestamp = 0;
     if args.testnet11 {
         info!(
@@ -395,7 +461,7 @@ fn apply_args_to_consensus_params(args: &Args, params: &mut Params) {
         let max_delay = args.delay.max(NETWORK_DELAY_BOUND as f64);
         let k = u64::max(calculate_ghostdag_k(2.0 * max_delay * args.bps, 0.05), params.ghostdag_k() as u64);
         let k = u64::min(k, KType::MAX as u64) as KType; // Clamp to KType::MAX
-        params.ghostdag_k = 10;
+        params.ghostdag_k = 20;
         params.mergeset_size_limit = k as u64 * 10;
         params.max_block_parents = u8::max((0.66 * k as f64) as u8, 10);
         params.target_time_per_block = (1000.0 / args.bps) as u64;
@@ -629,6 +695,100 @@ struct ConvergenceResults {
     competing_tips: u64,  
 }  
 
+fn analyze_quantitative_dynamics(consensus: &Consensus, genesis_hash: Hash) -> DynamicsResults {  
+    let hashes = topologically_ordered_hashes(&*consensus, genesis_hash, false);  
+      
+    let mut total_blocks = 0;  
+    let mut blue_blocks = 0;  
+    let mut red_blocks = 0;  
+    let mut anticone_sizes = Vec::new();  
+    let mut blue_scores = Vec::new();  
+    let mut dag_widths = Vec::new();  
+    let mut orphan_blocks = 0;  
+      
+    for (i, &hash) in hashes.iter().enumerate() {  
+        let ghostdag_data = consensus.ghostdag_store.get_data(hash).unwrap();  
+          
+        // Count blue/red blocks  
+        blue_blocks += ghostdag_data.mergeset_blues.len();  
+        red_blocks += ghostdag_data.mergeset_reds.len();  
+        total_blocks += ghostdag_data.mergeset_size();  
+          
+        // Calculate anticone size using traversal manager  
+        let _tips = vec![hash];  
+        let anticone = consensus.get_anticone(hash).unwrap();  
+        anticone_sizes.push(anticone.len());  
+          
+        // Track blue scores for growth rate  
+        blue_scores.push(ghostdag_data.blue_score);  
+          
+        // Calculate DAG width (blocks at similar height)  
+        let timestamp = consensus.headers_store.get_timestamp(hash).unwrap();  
+        let same_height_blocks = hashes.iter()  
+            .filter(|&&h| {  
+                let h_timestamp = consensus.headers_store.get_timestamp(h).unwrap();  
+                (h_timestamp as i64 - timestamp as i64).abs() < 1000 // Within 1 second  
+            })  
+            .count();  
+        dag_widths.push(same_height_blocks);  
+          
+        // Detect orphan blocks (blocks not in any mergeset)  
+        if i > 0 && ghostdag_data.mergeset_size() == 1 {  
+            orphan_blocks += 1;  
+        }  
+    }  
+      
+    let blue_ratio = blue_blocks as f64 / total_blocks as f64;  
+    let red_ratio = red_blocks as f64 / total_blocks as f64;  
+    let avg_anticone = anticone_sizes.iter().sum::<usize>() as f64 / anticone_sizes.len() as f64;  
+    let max_anticone = anticone_sizes.iter().max().unwrap_or(&0);  
+      
+    // Calculate blue score growth rate  
+    let blue_score_growth = if blue_scores.len() > 1 {  
+        (blue_scores.last().unwrap() - blue_scores.first().unwrap()) as f64 / blue_scores.len() as f64  
+    } else {  
+        0.0  
+    };  
+      
+    let avg_dag_width = dag_widths.iter().sum::<usize>() as f64 / dag_widths.len() as f64;  
+    let orphan_fraction = orphan_blocks as f64 / total_blocks as f64;  
+      
+    info!("[Quantitative Blue/Red Dynamics]");  
+    info!("Total blocks: {}", total_blocks);  
+    info!("Blue blocks: {} ({:.2}%)", blue_blocks, blue_ratio * 100.0);  
+    info!("Red blocks: {} ({:.2}%)", red_blocks, red_ratio * 100.0);  
+    info!("Average anticone size: {:.2}", avg_anticone);  
+    info!("Max anticone size: {}", max_anticone);  
+    info!("Blue score growth rate: {:.2} blocks/block", blue_score_growth);  
+    info!("Average DAG width: {:.2}", avg_dag_width);  
+    info!("Orphan fraction: {:.2}%", orphan_fraction * 100.0);  
+      
+    DynamicsResults {  
+        total_blocks,  
+        blue_blocks,  
+        red_blocks,  
+        blue_ratio,  
+        red_ratio,  
+        avg_anticone_size: avg_anticone,  
+        max_anticone_size: *max_anticone,  
+        blue_score_growth,  
+        avg_dag_width,  
+        orphan_fraction,  
+    }  
+}  
+  
+struct DynamicsResults {  
+    total_blocks: usize,  
+    blue_blocks: usize,  
+    red_blocks: usize,  
+    blue_ratio: f64,  
+    red_ratio: f64,  
+    avg_anticone_size: f64,  
+    max_anticone_size: usize,  
+    blue_score_growth: f64,  
+    avg_dag_width: f64,  
+    orphan_fraction: f64,  
+}
 
 //ends here
 #[cfg(test)]
