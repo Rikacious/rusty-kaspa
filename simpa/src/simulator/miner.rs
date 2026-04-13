@@ -1,3 +1,11 @@
+use crate::simulator::adversarial_metrics::{
+    AttackEvent,
+    AttackEventKind,
+    AdvantageSample,
+    SharedAdversarialMetrics,
+};
+use kaspa_consensus::model::stores::ghostdag::GhostdagStoreReader;
+use kaspa_hashes::Hash;
 use indexmap::IndexSet;
 use itertools::Itertools;
 use kaspa_consensus::consensus::Consensus;
@@ -84,6 +92,11 @@ pub struct Miner {
     pub(super) hash_power_fraction: f64,  
     pub(super) withheld_blocks: Vec<Block>,  
     pub(super) burst_release_counter: u64, 
+    pub(super) adversarial_metrics: SharedAdversarialMetrics,
+    pub(super) private_attacker_tip: Option<Hash>,
+    pub(super) private_attacker_tip_blue_score: u64,
+    pub(super) public_attacker_tip: Option<Hash>,
+    pub(super) public_attacker_tip_blue_score: u64,
 }
   
   
@@ -109,6 +122,7 @@ impl Miner {
 	is_adversarial: bool,//extended
 	attack_strategy: AttackStrategy,
 	hash_power_fraction: f64,
+ 	adversarial_metrics: SharedAdversarialMetrics,
     ) -> Self {
         let (schnorr_public_key, _) = pk.x_only_public_key();
         let script_pub_key_script = once(0x20).chain(schnorr_public_key.serialize()).chain(once(0xac)).collect_vec(); // TODO: Use script builder when available to create p2pk properly
@@ -139,7 +153,12 @@ impl Miner {
             hash_power_fraction,  
             withheld_blocks: Vec::new(),  
             burst_release_counter: 0,
-        }
+            adversarial_metrics,            
+	    private_attacker_tip: None,
+            private_attacker_tip_blue_score: 0,
+            public_attacker_tip: None,
+            public_attacker_tip_blue_score: 0,
+	}
     }
 
     fn build_new_block(&mut self, timestamp: u64) -> Block {
@@ -156,7 +175,99 @@ impl Miner {
         block_template.block.header.finalize();
         block_template.block.to_immutable()
     }
+    fn block_blue_score(&self, hash: Hash) -> Option<u64> {
+        self.consensus
+            .ghostdag_store
+            .get_data(hash)
+            .ok()
+            .map(|data| data.blue_score)
+    }
 
+    fn selected_parent_of(&self, block: &Block) -> Option<Hash> {
+        block.header.direct_parents().iter().copied().next()
+    }
+
+    fn estimated_block_blue_score(&self, block: &Block) -> u64 {
+        self.block_blue_score(block.hash())
+            .or_else(|| {
+                self.selected_parent_of(block)
+                    .and_then(|parent| self.block_blue_score(parent).map(|s| s + 1))
+            })
+            .unwrap_or(0)
+    }
+
+    fn best_withheld_tip_info(&self) -> Option<(Hash, u64)> {
+        self.withheld_blocks
+            .iter()
+            .map(|b| (b.hash(), self.estimated_block_blue_score(b)))
+            .max_by_key(|(_, score)| *score)
+    }
+
+    fn refresh_private_tip_from_withheld(&mut self) {
+        if let Some((hash, score)) = self.best_withheld_tip_info() {
+            self.private_attacker_tip = Some(hash);
+            self.private_attacker_tip_blue_score = score;
+        } else {
+            self.private_attacker_tip = None;
+            self.private_attacker_tip_blue_score = 0;
+        }
+    }
+
+    fn update_public_tip_with(&mut self, block: &Block) {
+        let score = self.estimated_block_blue_score(block);
+        if score >= self.public_attacker_tip_blue_score {
+            self.public_attacker_tip = Some(block.hash());
+            self.public_attacker_tip_blue_score = score;
+        }
+    }
+
+    fn current_honest_tip_blue_score(&self) -> u64 {
+        self.consensus
+            .get_virtual_parents()
+            .iter()
+            .next()
+            .copied()
+            .and_then(|tip| self.block_blue_score(tip))
+            .unwrap_or(0)
+    }  
+    fn record_attack_event(&self, env: &Environment<Block>, block: &Block, kind: AttackEventKind) {
+        let blue_score = self.estimated_block_blue_score(block);
+        let selected_parent = self.selected_parent_of(block);
+
+        if let Ok(mut metrics) = self.adversarial_metrics.lock() {
+            metrics.record_event(AttackEvent {
+                miner_id: self.id,
+                is_adversarial: self.is_adversarial,
+                sim_time_ms: env.now(),
+                block_hash: block.hash(),
+                blue_score,
+                selected_parent,
+                kind,
+            });
+        }
+    }
+    fn record_advantage_sample(&self, env: &Environment<Block>, block: &Block) {
+        if !self.is_adversarial {
+            return;
+        }
+
+        let honest_blue_score = self.current_honest_tip_blue_score();
+        let attacker_blue_score = self
+            .private_attacker_tip_blue_score
+            .max(self.public_attacker_tip_blue_score);
+
+        let advantage = attacker_blue_score as i64 - honest_blue_score as i64;
+
+        if let Ok(mut metrics) = self.adversarial_metrics.lock() {
+            metrics.record_advantage(AdvantageSample {
+                sim_time_ms: env.now(),
+                block_hash: block.hash(),
+                honest_blue_score,
+                attacker_blue_score,
+                advantage,
+            });
+        }
+    }
     fn build_txs(&mut self) -> Vec<Transaction> {
         let virtual_read = self.consensus.virtual_stores.read();
         let virtual_state = virtual_read.state.get().unwrap();
@@ -227,43 +338,66 @@ impl Miner {
             vec![],
         )
     }
+        pub fn mine(&mut self, env: &mut Environment<Block>) -> Suspension {
+        let block = self.build_new_block(env.now());
 
-    pub fn mine(&mut self, env: &mut Environment<Block>) -> Suspension {  
-    let block = self.build_new_block(env.now());  
-      
-    if self.is_adversarial {  
-        match self.attack_strategy {  
-            AttackStrategy::Withhold(withhold_prob) => {  
-                if self.rng.r#gen::<f64>() < withhold_prob {  
-                    // Withhold the block  
-                    self.withheld_blocks.push(block);  
-                } else {  
-                    // Release the block  
-                    env.broadcast(self.id, block);  
-                }  
-            }  
-            AttackStrategy::BurstRelease(burst_size) => {  
-                self.withheld_blocks.push(block);  
-                self.burst_release_counter += 1;  
-                  
-                if self.burst_release_counter >= burst_size {  
-                    // Release all withheld blocks in burst  
-                    for withheld_block in self.withheld_blocks.drain(..) {  
-                        env.broadcast(self.id, withheld_block);  
-                    }  
-                    self.burst_release_counter = 0;  
-                }  
-            }  
-            AttackStrategy::None => {  
-                env.broadcast(self.id, block);  
-            }  
-        }  
-    } else {  
-        env.broadcast(self.id, block);  
-    }  
-      
-    self.sample_mining_interval()  
-}    
+        if self.is_adversarial {
+            match self.attack_strategy {
+                AttackStrategy::Withhold(withhold_prob) => {
+                    if self.rng.r#gen::<f64>() < withhold_prob {
+                        self.withheld_blocks.push(block.clone());
+                        self.refresh_private_tip_from_withheld();
+                        self.record_attack_event(env, &block, AttackEventKind::WithheldBlockCreated);
+                        self.record_advantage_sample(env, &block);
+                    } else {
+                        self.update_public_tip_with(&block);
+                        self.record_attack_event(env, &block, AttackEventKind::WithheldBlockReleased);
+                        env.broadcast(self.id, block.clone());
+                        self.record_advantage_sample(env, &block);
+                    }
+                }
+                AttackStrategy::BurstRelease(burst_size) => {
+                    self.withheld_blocks.push(block.clone());
+                    self.refresh_private_tip_from_withheld();
+                    self.burst_release_counter += 1;
+                    self.record_attack_event(env, &block, AttackEventKind::WithheldBlockCreated);
+                    self.record_advantage_sample(env, &block);
+
+                    if self.burst_release_counter >= burst_size {
+                        let released_blocks: Vec<Block> = self.withheld_blocks.drain(..).collect();
+                        let released_count = released_blocks.len();
+
+                        self.private_attacker_tip = None;
+                        self.private_attacker_tip_blue_score = 0;
+
+                        for withheld_block in released_blocks {
+                            self.update_public_tip_with(&withheld_block);
+                            self.record_attack_event(
+                                env,
+                                &withheld_block,
+                                AttackEventKind::BurstReleased { released_count },
+                            );
+                            env.broadcast(self.id, withheld_block.clone());
+                            self.record_advantage_sample(env, &withheld_block);
+                        }
+
+                        self.burst_release_counter = 0;
+                    }
+                }
+                AttackStrategy::None => {
+                    self.update_public_tip_with(&block);
+                    self.record_attack_event(env, &block, AttackEventKind::PrivateTipExtended);
+                    env.broadcast(self.id, block.clone());
+                    self.record_advantage_sample(env, &block);
+                }
+            }
+        } else {
+            env.broadcast(self.id, block.clone());
+        }
+
+        self.sample_mining_interval()
+    } 
+             
 
     fn sample_mining_interval(&mut self) -> Suspension {
         Suspension::Timeout(max((self.dist.sample(&mut self.rng) * 1000.0) as u64, 1))

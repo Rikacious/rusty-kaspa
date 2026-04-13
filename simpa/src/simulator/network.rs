@@ -1,4 +1,5 @@
 use crate::simulator::miner::AttackStrategy;
+use crate::simulator::adversarial_metrics::SharedAdversarialMetrics;
 use async_channel::unbounded;
 use kaspa_consensus_core::mining_rules::MiningRules;
 use kaspa_consensus_notify::root::ConsensusNotificationRoot;
@@ -45,17 +46,18 @@ impl KaspaNetworkSimulator {
 
 	}
     pub fn init_with_adversarial(
-    	&mut self,
-    	num_miners: u64,
-    	target_txs_per_block: u64,
-    	rocksdb_stats: bool,
-    	rocksdb_stats_period_sec: Option<u32>,
-    	rocksdb_files_limit: Option<i32>,
-    	rocksdb_mem_budget: Option<usize>,
-    	long_payload: bool,
-    	adversarial_hash_power: f64,
-    	attack_strategy: AttackStrategy,
-	) -> &mut Self {  
+    &mut self,
+    num_miners: u64,
+    target_txs_per_block: u64,
+    rocksdb_stats: bool,
+    rocksdb_stats_period_sec: Option<u32>,
+    rocksdb_files_limit: Option<i32>,
+    rocksdb_mem_budget: Option<usize>,
+    long_payload: bool,
+    adversarial_hash_power: f64,
+    attack_strategy: AttackStrategy,
+    adversarial_metrics: SharedAdversarialMetrics,
+) -> &mut Self {
         let secp = secp256k1::Secp256k1::new();  
         let mut rng = rand::thread_rng();  
           // Calculate number of adversarial miners  
@@ -113,21 +115,22 @@ impl KaspaNetworkSimulator {
         		0.0
     		}
 		};
-	let miner_process = Box::new(Miner::new(  
-                i,  
-                self.bps,  
-                hash_power_fraction,  
-                sk,  
-                pk,  
-                consensus.clone(),  
-                &self.config,  
-                target_txs_per_block,  
-                self.target_blocks,  
-                long_payload,  
-                is_adversarial,  
-                attack_strategy.clone(),  
-                hash_power_fraction,  
-            ));  
+		let miner_process = Box::new(Miner::new(
+    i,
+    self.bps,
+    hash_power_fraction,
+    sk,
+    pk,
+    consensus.clone(),
+    &self.config,
+    target_txs_per_block,
+    self.target_blocks,
+    long_payload,
+    is_adversarial,
+    attack_strategy.clone(),
+    hash_power_fraction,
+    adversarial_metrics.clone(),
+));
             self.simulation.register(i, miner_process);  
             self.consensuses.push((consensus, handles, lifetime));  
         }  
@@ -135,15 +138,16 @@ impl KaspaNetworkSimulator {
     }
 
     pub fn init(
-        &mut self,
-        num_miners: u64,
-        target_txs_per_block: u64,
-        rocksdb_stats: bool,
-        rocksdb_stats_period_sec: Option<u32>,
-        rocksdb_files_limit: Option<i32>,
-        rocksdb_mem_budget: Option<usize>,
-        long_payload: bool,
-    ) -> &mut Self {
+    &mut self,
+    num_miners: u64,
+    target_txs_per_block: u64,
+    rocksdb_stats: bool,
+    rocksdb_stats_period_sec: Option<u32>,
+    rocksdb_files_limit: Option<i32>,
+    rocksdb_mem_budget: Option<usize>,
+    long_payload: bool,
+    adversarial_metrics: SharedAdversarialMetrics,
+) -> &mut Self {
         let secp = secp256k1::Secp256k1::new();
         let mut rng = rand::thread_rng();
         for i in 0..num_miners {
@@ -183,21 +187,21 @@ impl KaspaNetworkSimulator {
             let handles = consensus.run_processors();
             let (sk, pk) = secp.generate_keypair(&mut rng);
             let miner_process = Box::new(Miner::new(
-                i,
-                self.bps,
-                1f64 / num_miners as f64,
-                sk,
-                pk,
-                consensus.clone(),
-                &self.config,
-                target_txs_per_block,
-		 self.target_blocks,
-                long_payload,
-		// Adversarial configuration  
-    		false,  // is_adversarial  
-    		AttackStrategy::None,  // attack_strategy  
-    		0.0,   // hash_power_fraction 
-            ));
+    i,
+    self.bps,
+    1f64 / num_miners as f64,
+    sk,
+    pk,
+    consensus.clone(),
+    &self.config,
+    target_txs_per_block,
+    self.target_blocks,
+    long_payload,
+    false,
+    AttackStrategy::None,
+    0.0,
+    adversarial_metrics.clone(),
+));
             self.simulation.register(i, miner_process);
             self.consensuses.push((consensus, handles, lifetime));
         }
