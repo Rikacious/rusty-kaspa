@@ -1,3 +1,5 @@
+use crate::simulator::adversarial_metrics::SharedAdversarialMetrics;
+use crate::simulator::miner::AttackStrategy;
 use async_channel::unbounded;
 use kaspa_consensus_core::mining_rules::MiningRules;
 use kaspa_consensus_notify::root::ConsensusNotificationRoot;
@@ -42,6 +44,89 @@ impl KaspaNetworkSimulator {
             output_dir,
         }
     }
+    pub fn init_with_adversarial(
+        &mut self,
+        num_miners: u64,
+        target_txs_per_block: u64,
+        rocksdb_stats: bool,
+        rocksdb_stats_period_sec: Option<u32>,
+        rocksdb_files_limit: Option<i32>,
+        rocksdb_mem_budget: Option<usize>,
+        long_payload: bool,
+        adversarial_hash_power: f64,
+        attack_strategy: AttackStrategy,
+        adversarial_metrics: SharedAdversarialMetrics,
+    ) -> &mut Self {
+        let secp = secp256k1::Secp256k1::new();
+        let mut rng = rand::thread_rng();
+        // Calculate number of adversarial miners
+        let num_adversarial = ((num_miners as f64 * adversarial_hash_power).round() as u64).min(num_miners);
+        let num_honest = num_miners.saturating_sub(num_adversarial);
+
+        for i in 0..num_miners {
+            let mut builder = ConnBuilder::default().with_files_limit(fd_budget::limit() / 2 / num_miners as i32);
+            if let Some(rocksdb_files_limit) = rocksdb_files_limit {
+                builder = builder.with_files_limit(rocksdb_files_limit);
+            }
+            if let Some(rocksdb_mem_budget) = rocksdb_mem_budget {
+                builder = builder.with_mem_budget(rocksdb_mem_budget);
+            }
+
+            let (lifetime, db) = match (i == 0, &self.output_dir, rocksdb_stats, rocksdb_stats_period_sec) {
+                (true, Some(dir), true, Some(rocksdb_stats_period_sec)) => {
+                    create_permanent_db!(dir, builder.enable_stats().with_stats_period(rocksdb_stats_period_sec))
+                }
+                (true, Some(dir), true, None) => create_permanent_db!(dir, builder.enable_stats()),
+                (true, Some(dir), false, _) => create_permanent_db!(dir, builder),
+
+                (_, _, true, Some(rocksdb_stats_period_sec)) => {
+                    create_temp_db!(builder.enable_stats().with_stats_period(rocksdb_stats_period_sec))
+                }
+                (_, _, true, None) => create_temp_db!(builder.enable_stats()),
+                (_, _, false, _) => create_temp_db!(builder),
+            };
+            let (dummy_notification_sender, _) = unbounded();
+            let notification_root = Arc::new(ConsensusNotificationRoot::new(dummy_notification_sender));
+            let consensus = Arc::new(Consensus::new(
+                db,
+                self.config.clone(),
+                Default::default(),
+                notification_root,
+                Default::default(),
+                Default::default(),
+                unix_now(),
+                Arc::new(MiningRules::default()),
+            ));
+            let handles = consensus.run_processors();
+            let (sk, pk) = secp.generate_keypair(&mut rng);
+            // Determine if this miner is adversarial and calculate hash power
+            let is_adversarial = i < num_adversarial;
+            let hash_power_fraction = if is_adversarial {
+                if num_adversarial > 0 { adversarial_hash_power / num_adversarial as f64 } else { 0.0 }
+            } else {
+                if num_honest > 0 { (1.0 - adversarial_hash_power) / num_honest as f64 } else { 0.0 }
+            };
+            let miner_process = Box::new(Miner::new(
+                i,
+                self.bps,
+                hash_power_fraction,
+                sk,
+                pk,
+                consensus.clone(),
+                &self.config,
+                target_txs_per_block,
+                self.target_blocks,
+                long_payload,
+                is_adversarial,
+                attack_strategy.clone(),
+                hash_power_fraction,
+                adversarial_metrics.clone(),
+            ));
+            self.simulation.register(i, miner_process);
+            self.consensuses.push((consensus, handles, lifetime));
+        }
+        self
+    }
 
     pub fn init(
         &mut self,
@@ -52,6 +137,7 @@ impl KaspaNetworkSimulator {
         rocksdb_files_limit: Option<i32>,
         rocksdb_mem_budget: Option<usize>,
         long_payload: bool,
+        adversarial_metrics: SharedAdversarialMetrics,
     ) -> &mut Self {
         let secp = secp256k1::Secp256k1::new();
         let mut rng = rand::thread_rng();
@@ -102,6 +188,10 @@ impl KaspaNetworkSimulator {
                 target_txs_per_block,
                 self.target_blocks,
                 long_payload,
+                false,
+                AttackStrategy::None,
+                0.0,
+                adversarial_metrics.clone(),
             ));
             self.simulation.register(i, miner_process);
             self.consensuses.push((consensus, handles, lifetime));

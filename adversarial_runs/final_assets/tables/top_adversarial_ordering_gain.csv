@@ -1,0 +1,11 @@
+run_name,attack,bps,delay_ms,block_region,stable_frames,degraded_frames,collapse_frames,final_adversarial_ordering_gain,final_transaction_reorder_frequency,final_finality_inversion_rate,final_fair_confirmation_latency_gap,block_red_ratio,block_dag_width
+burst_bps74_100ms,burst,74,100,degraded,0,21,0,0.84813599,0.00034292,0.00051206,-0.024837,0.0,18
+burst_bps10_500ms,burst,10,500,degraded,2,19,0,0.6867939,0.0001632,0.00020665,0.174932,0.0,18
+burst_bps50_100ms,burst,50,100,degraded,3,18,0,0.67781951,0.00020511,0.00026161,0.007506,0.0,9
+burst_bps74_20ms,burst,74,20,degraded,8,13,0,0.56004912,3.635e-05,4.282e-05,0.019938,0.0,15
+burst_bps74_500ms,burst,74,500,collapse,0,0,22,0.55650029,0.00167535,0.00179433,0.009234,0.0,55
+burst_bps1_100ms,burst,1,100,degraded,15,6,0,0.52965134,3.44e-06,3.97e-06,-0.981381,0.0,8
+burst_bps50_500ms,burst,50,500,collapse,0,1,21,0.50226844,0.00121042,0.00128653,-0.01285,0.0,31
+burst_bps10_20ms,burst,10,20,degraded,9,12,0,0.47322637,5.61e-06,6.5e-06,-0.029529,0.0,10
+burst_bps1_20ms,burst,1,20,stable,14,7,0,0.39721887,9.2e-07,6.5e-07,0.337645,0.0,4
+burst_bps50_20ms,burst,50,20,degraded,10,11,0,0.38706817,0.00014143,0.00017011,0.020051,0.0,12

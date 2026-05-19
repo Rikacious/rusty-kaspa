@@ -42,7 +42,6 @@ serde.workspace = true
 faster-hex.workspace = true
 kaspa-testing-integration.workspace = true
 
-
 [features]
 heap = ["dhat", "kaspa-alloc/heap"]
 semaphore-trace = ["kaspa-utils/semaphore-trace"]

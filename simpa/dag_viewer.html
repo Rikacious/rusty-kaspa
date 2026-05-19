@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8" />
+  <title>DAG Visualizer</title>
+
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      margin: 20px;
+      background: #111;
+      color: #eee;
+    }
+
+    h1 {
+      margin-bottom: 10px;
+    }
+
+    svg {
+      border: 1px solid #444;
+      background: #181818;
+      margin-top: 12px;
+    }
+
+    .edge {
+  stroke: #888;
+  stroke-width: 0.5;
+  opacity: 0.35;
+}
+
+.selected-edge {
+  stroke: #ffffff;
+  stroke-width: 0.8;
+  opacity: 0.55;
+}
+
+    .node {
+      stroke: #ffffff;
+      stroke-width: 1.5;
+    }
+
+    .label {
+      fill: #ffffff;
+      font-size: 12px;
+      text-anchor: middle;
+      dominant-baseline: middle;
+      pointer-events: none;
+    }
+
+    .panel {
+      margin-top: 12px;
+      padding: 10px;
+      background: #222;
+      border: 1px solid #444;
+      width: 780px;
+    }
+
+    code {
+      color: #9be7ff;
+    }
+  </style>
+</head>
+
+<body>
+  <h1>DAG Visualizer</h1>
+
+  <p>
+    Load your file:
+    <code>dag_frames_dummy.json</code>
+  </p>
+
+  <input type="file" id="fileInput" accept=".json" />
+
+  <div class="panel">
+  <label for="frameSlider">Frame:</label>
+  <input type="range" id="frameSlider" min="0" max="0" value="0" style="width: 500px;" />
+  <span id="frameLabel">0 / 0</span>
+</div>
+
+  <svg id="dag" width="800" height="500"></svg>
+
+  <script>
+    const svg = document.getElementById("dag");
+    const info = document.getElementById("info");
+	let loadedFrames = [];
+	let currentFrameIndex = 0;
+
+	const frameSlider = document.getElementById("frameSlider");
+	const frameLabel = document.getElementById("frameLabel");
+    function nodeColor(block) {
+      if (block.is_withheld) return "purple";
+      if (block.is_hourglass) return "gold";
+
+      if (block.color === "Blue") return "#1e90ff";
+      if (block.color === "Red") return "#ff4040";
+
+      return "#777777";
+    }
+
+    function regionBackground(region) {
+      if (region === "Stable") return "#12351f";
+      if (region === "Degraded") return "#4a3a10";
+      if (region === "Collapse") return "#4a1010";
+
+      return "#181818";
+    }
+
+    function renderFrame(frame) {
+      svg.innerHTML = "";
+
+      svg.style.background = regionBackground(frame.classification.region);
+
+      const width = svg.clientWidth;
+      const height = svg.clientHeight;
+
+      const blocks = frame.blocks;
+      const edges = frame.edges;
+
+      if (!blocks || blocks.length === 0) {
+        info.innerHTML = "No blocks found in this frame.";
+        return;
+      }
+// Browser-side topology layout.
+// Do not trust Rust y for whole-DAG mode because it collapses most honest
+// selected-parent blocks onto one lane.
+const minTime = Math.min(...blocks.map(b => b.timestamp));
+const maxTime = Math.max(...blocks.map(b => b.timestamp));
+
+const bucketSeconds = 10;
+const buckets = new Map();
+
+for (const block of blocks) {
+  const bucket = Math.floor((block.timestamp - minTime) / bucketSeconds);
+  if (!buckets.has(bucket)) buckets.set(bucket, []);
+  buckets.get(bucket).push(block);
+}
+
+for (const bucketBlocks of buckets.values()) {
+  bucketBlocks.sort((a, b) => {
+    if (a.blue_score !== b.blue_score) return a.blue_score - b.blue_score;
+    return a.block_id - b.block_id;
+  });
+}
+
+const visualPos = new Map();
+
+for (const [bucket, bucketBlocks] of buckets.entries()) {
+  const n = bucketBlocks.length;
+
+  for (let i = 0; i < n; i++) {
+    const block = bucketBlocks[i];
+
+    const x =
+      80 +
+      ((block.timestamp - minTime) / Math.max(1, maxTime - minTime)) *
+      (width - 160);
+
+    // Spread blocks vertically inside each time bucket.
+    // This is what reveals the DAG shape.
+    const y =
+      n === 1
+        ? height / 2
+        : 60 + (i / (n - 1)) * (height - 120);
+
+    visualPos.set(block.block_id, { x, y });
+  }
+}
+
+const byId = new Map(blocks.map(b => [b.block_id, b]));
+
+     for (const edge of edges) {
+  const parent = byId.get(edge.from_parent);
+  const child = byId.get(edge.to_child);
+
+  if (!parent || !child) continue;
+
+  const p = visualPos.get(parent.block_id);
+  const c = visualPos.get(child.block_id);
+
+  if (!p || !c) continue;
+
+  const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+
+  line.setAttribute("x1", p.x);
+  line.setAttribute("y1", p.y);
+  line.setAttribute("x2", c.x);
+  line.setAttribute("y2", c.y);
+  line.setAttribute("class", edge.selected_parent_edge ? "selected-edge" : "edge");
+
+  if (edge.withheld_edge) {
+    line.setAttribute("stroke-dasharray", "6,4");
+  }
+
+  svg.appendChild(line);
+}
+
+      for (const block of blocks) {
+ 	const p = visualPos.get(block.block_id);
+	if (!p) continue;
+
+	const cx = p.x;
+	const cy = p.y;
+
+        const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+
+        circle.setAttribute("cx", cx);
+        circle.setAttribute("cy", cy);
+        circle.setAttribute("r", 4);
+        circle.setAttribute("fill", nodeColor(block));
+        circle.setAttribute("class", "node");
+
+        const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
+
+        title.textContent =
+          `block_id = ${block.block_id}\n` +
+          `creator = ${block.creator}\n` +
+          `color = ${block.color}\n` +
+          `blue_score = ${block.blue_score}\n` +
+          `anticone_size = ${block.anticone_size}\n` +
+          `merge_set_size = ${block.merge_set_size}\n` +
+          `withheld = ${block.is_withheld}\n` +
+          `hourglass = ${block.is_hourglass}`;
+
+        circle.appendChild(title);
+        svg.appendChild(circle);
+
+        const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
+
+        label.setAttribute("x", cx);
+        label.setAttribute("y", cy);
+        label.setAttribute("class", "label");
+        label.textContent = block.block_id;
+
+        <!-- svg.appendChild(label);-->
+      }
+
+      info.innerHTML = `
+        <strong>Region:</strong> ${frame.classification.region}<br/>
+        <strong>Time window:</strong> ${frame.start_time} → ${frame.end_time}<br/>
+        <strong>Total blocks:</strong> ${frame.metrics.total_blocks}<br/>
+        <strong>Blue blocks:</strong> ${frame.metrics.blue_blocks}<br/>
+        <strong>Red blocks:</strong> ${frame.metrics.red_blocks}<br/>
+        <strong>Blue ratio:</strong> ${frame.metrics.blue_ratio.toFixed(3)}<br/>
+        <strong>Red ratio:</strong> ${frame.metrics.red_ratio.toFixed(3)}<br/>
+        <strong>DAG width:</strong> ${frame.metrics.dag_width}<br/>
+        <strong>Average anticone size:</strong> ${frame.metrics.avg_anticone_size.toFixed(2)}<br/>
+        <strong>Max anticone size:</strong> ${frame.metrics.max_anticone_size}<br/>
+        <strong>Advantage:</strong> ${frame.metrics.advantage}<br/>
+
+        <br/>
+
+        <strong>Classification reasons:</strong>
+        <ul>
+          ${frame.classification.reasons.map(reason => `<li>${reason}</li>`).join("")}
+        </ul>
+      `;
+    }
+
+    document.getElementById("fileInput").addEventListener("change", async event => {
+  const file = event.target.files[0];
+
+  if (!file) return;
+
+  const text = await file.text();
+  loadedFrames = JSON.parse(text);
+
+  currentFrameIndex = 0;
+
+  frameSlider.min = 0;
+  frameSlider.max = loadedFrames.length - 1;
+  frameSlider.value = 0;
+
+  updateFrameLabel();
+  renderFrame(loadedFrames[currentFrameIndex]);
+});
+
+frameSlider.addEventListener("input", event => {
+  if (loadedFrames.length === 0) return;
+
+  currentFrameIndex = Number(event.target.value);
+
+  updateFrameLabel();
+  renderFrame(loadedFrames[currentFrameIndex]);
+});
+
+function updateFrameLabel() {
+  if (loadedFrames.length === 0) {
+    frameLabel.textContent = "0 / 0";
+    return;
+  }
+
+  frameLabel.textContent = `${currentFrameIndex + 1} / ${loadedFrames.length}`;
+}
+  </script>
+</body>
+</html>

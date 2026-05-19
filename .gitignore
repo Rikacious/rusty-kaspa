@@ -1,18 +1,32 @@
-target
-web-root
-**/.idea/
-/rust-toolchain
-/.vscode/
-.zed
-**/db-*
-/testing/integration/testdata/dags_for_json_tests/goref-mainnet
-/testing/integration/testdata/dags_for_json_tests/goref-1.6M-tx-10K-blocks
-analyzer-target
+# Rust build output
+target/
+simpa/target/
+
+# Python env/cache
+.venv/
+simpa/.venv/
+__pycache__/
+*.pyc
+
+# Archives/backups/temp
+*.zip
+*.tar
+*.tar.gz
+*.bak*
+*.tmp
+*.save
 .DS_Store
-*.code-workspace
-/setup
-testing/integration/perflogs*
-Servers.toml
-release
-package-sizes.js
-rustbridge_*.log
+
+# Logs
+*.log
+adversarial_runs/logs/
+dag_reconstruction/logs/
+
+# Large raw experiment archives kept in Google Drive
+Quantitative_exp/
+adversarial_runs_final/
+dag_reconstruction/
+adversarial_runs/csv/
+adversarial_runs/metrics/
+adversarial_runs/metrics_tx/
+adversarial_runs/metrics_timeline/
